@@ -11,8 +11,6 @@ from docx.opc.packuri import PackURI
 from docx.opc.part import Part
 from docx.oxml import OxmlElement
 from docx.oxml.ns import nsdecls, qn
-from odf import teletype
-from odf.opendocument import load as load_odt
 
 NBSP = "\u00A0"  # Espace insécable Word
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -60,7 +58,7 @@ def extraire_document(flux_ou_chemin, extension: str) -> DocumentSource:
     if ext == ".docx":
         return _lire_docx_complet(flux_ou_chemin)
     elif ext == ".odt":
-        return _lire_odt_complet(flux_ou_chemin)
+        return _lire_odt_xml(flux_ou_chemin)
     elif ext in (".md", ".txt"):
         return _lire_texte_ou_md(flux_ou_chemin, is_md=(ext == ".md"))
     raise ValueError(f"Format non supporté : {ext}. Formats acceptés : .docx, .odt, .md, .txt")
@@ -133,58 +131,93 @@ def _lire_docx_complet(flux_ou_chemin) -> DocumentSource:
     return src
 
 
-def _lire_odt_complet(flux_ou_chemin) -> DocumentSource:
+def _lire_odt_xml(flux_ou_chemin) -> DocumentSource:
+    """Parseur ODT natif via zipfile + lxml (sans dépendance externe odfpy)."""
     if isinstance(flux_ou_chemin, io.BytesIO):
         flux_ou_chemin.seek(0)
-    doc = load_odt(flux_ou_chemin)
+
     src = DocumentSource()
+    ns = {
+        "office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
+        "text": "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+        "style": "urn:oasis:names:tc:opendocument:xmlns:style:1.0",
+        "fo": "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0",
+        "draw": "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0",
+    }
+
+    with zipfile.ZipFile(flux_ou_chemin, "r") as z:
+        if "content.xml" not in z.namelist():
+            raise ValueError("Fichier .odt invalide : content.xml introuvable.")
+        root = etree.fromstring(z.read("content.xml"))
 
     styles_italiques, styles_gras = set(), set()
-    for style in doc.automaticstyles.childNodes + doc.styles.childNodes:
-        nom = style.getAttribute("name")
-        for prop in style.childNodes:
-            if prop.getAttribute("fontstyle") == "italic":
+    for st in root.findall(".//style:style", namespaces=ns):
+        nom = st.get(f"{{{ns['style']}}}name")
+        t_props = st.find("style:text-properties", namespaces=ns)
+        if t_props is not None:
+            if t_props.get(f"{{{ns['fo']}}}font-style") == "italic":
                 styles_italiques.add(nom)
-            if prop.getAttribute("fontweight") == "bold":
+            if t_props.get(f"{{{ns['fo']}}}font-weight") == "bold":
                 styles_gras.add(nom)
 
     compteur_notes = 1
 
-    def extraire_noeuds(parent_node, segs_cibles: List[SegmentTexte]):
+    def _parcourir_noeud(elem, segs_cibles: List[SegmentTexte], ital=False, gras=False):
         nonlocal compteur_notes
-        for node in parent_node.childNodes:
-            if node.nodeType == 3:
-                segs_cibles.append(SegmentTexte(str(node)))
-            elif node.qname[1] == "span":
-                st = node.getAttribute("stylename")
-                txt = teletype.extractText(node)
-                segs_cibles.append(
-                    SegmentTexte(txt, italique=(st in styles_italiques), gras=(st in styles_gras))
+        if elem.text:
+            segs_cibles.append(SegmentTexte(elem.text, italique=ital, gras=gras))
+
+        for child in elem:
+            tag = etree.QName(child).localname
+            if tag == "span":
+                st_name = child.get(f"{{{ns['text']}}}style-name")
+                _parcourir_noeud(
+                    child,
+                    segs_cibles,
+                    ital=(ital or st_name in styles_italiques),
+                    gras=(gras or st_name in styles_gras),
                 )
-            elif node.qname[1] == "note" and node.getAttribute("noteclass") == "footnote":
+            elif tag == "s":
+                nb_esp = int(child.get(f"{{{ns['text']}}}c") or 1)
+                segs_cibles.append(SegmentTexte(" " * nb_esp, italique=ital, gras=gras))
+            elif tag == "tab":
+                segs_cibles.append(SegmentTexte(" ", italique=ital, gras=gras))
+            elif tag == "note" and child.get(f"{{{ns['text']}}}note-class") == "footnote":
                 nid = str(compteur_notes)
                 compteur_notes += 1
                 segs_note = []
-                for sub in node.childNodes:
-                    if sub.qname[1] == "note-body":
-                        for p_note in sub.childNodes:
-                            extraire_noeuds(p_note, segs_note)
+                body = child.find("text:note-body", namespaces=ns)
+                if body is not None:
+                    for p_note in body:
+                        _parcourir_noeud(p_note, segs_note)
                 if segs_note:
                     src.notes[nid] = NoteBasDePage(note_id=nid, segments=segs_note)
                     segs_cibles.append(SegmentTexte("", note_id=nid))
-            elif node.qname[1] == "frame":
+            elif tag == "frame":
                 src.nb_graphiques += 1
             else:
-                segs_cibles.append(SegmentTexte(teletype.extractText(node)))
+                _parcourir_noeud(child, segs_cibles, ital=ital, gras=gras)
 
-    for elem in doc.text.childNodes:
-        if elem.qname[1] in ("p", "h"):
-            niveau = int(elem.getAttribute("outlinelevel") or 0) if elem.qname[1] == "h" else 0
-            segs = []
-            extraire_noeuds(elem, segs)
-            p_brut = ParagrapheBrut(segments=segs, niveau_titre=niveau)
-            if p_brut.texte_complet or any(s.note_id for s in segs):
-                src.paragraphes.append(p_brut)
+            if child.tail:
+                segs_cibles.append(SegmentTexte(child.tail, italique=ital, gras=gras))
+
+    office_text = root.find(".//office:body/office:text", namespaces=ns)
+    if office_text is not None:
+        for elem in office_text:
+            tag = etree.QName(elem).localname
+            if tag in ("p", "h"):
+                niveau = int(elem.get(f"{{{ns['text']}}}outline-level") or 0) if tag == "h" else 0
+                st_name = elem.get(f"{{{ns['text']}}}style-name") or ""
+                segs = []
+                _parcourir_noeud(
+                    elem,
+                    segs,
+                    ital=(st_name in styles_italiques),
+                    gras=(st_name in styles_gras),
+                )
+                p_brut = ParagrapheBrut(segments=segs, niveau_titre=niveau)
+                if p_brut.texte_complet or any(s.note_id for s in segs):
+                    src.paragraphes.append(p_brut)
 
     return src
 

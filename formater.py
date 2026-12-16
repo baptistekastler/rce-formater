@@ -290,8 +290,7 @@ def _lire_texte_ou_md(flux_ou_chemin, is_md: bool) -> DocumentSource:
     return src
 
 
-
-# 2. Passage au nettoyage typographique des documents précédemment normalisés. On a associé à chaque paragraphe son type avant. 
+# 2. Passage au nettoyage typographique des documents précédemment normalisés. On a associé à chaque paragraphe son type avant.
 
 MOIS_FR = r"(?:janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre)"
 
@@ -446,7 +445,7 @@ def appliquer_enrichissements_segments(seg: SegmentTexte) -> List[SegmentTexte]:
 
     final: List[SegmentTexte] = []
     motif_italiques_auto = re.compile(
-        rf"(et{NBSP}al\.",
+        rf"(et{NBSP}al\.)",
         flags=re.IGNORECASE,
     )
     for s in intermediaire:
@@ -457,9 +456,7 @@ def appliquer_enrichissements_segments(seg: SegmentTexte) -> List[SegmentTexte]:
         for m in motif_italiques_auto.finditer(s.texte):
             if m.start() > p2:
                 final.append(SegmentTexte(s.texte[p2 : m.start()], s.italique, s.gras))
-            expr = m.group(0)
-            else:
-                expr = f"et{NBSP}al."
+            expr = f"et{NBSP}al."
             final.append(SegmentTexte(expr, italique=True, gras=s.gras))
             p2 = m.end()
         if p2 < len(s.texte):

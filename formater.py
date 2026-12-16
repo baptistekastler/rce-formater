@@ -445,7 +445,7 @@ def appliquer_enrichissements_segments(seg: SegmentTexte) -> List[SegmentTexte]:
 
     final: List[SegmentTexte] = []
     motif_italiques_auto = re.compile(
-        rf"(et{NBSP}al\.)",
+        rf"et{NBSP}al\.",
         flags=re.IGNORECASE,
     )
     for s in intermediaire:

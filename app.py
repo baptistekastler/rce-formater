@@ -1,7 +1,7 @@
 import io
 import os
 import streamlit as st
-from formatter import generer_document_rce
+from formater import generer_document_rce
 
 st.set_page_config(page_title="Formatage RCE", page_icon="📄", layout="centered")
 

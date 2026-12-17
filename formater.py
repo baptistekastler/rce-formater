@@ -2,7 +2,7 @@ import io
 import os
 import re
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Set, Tuple
 from lxml import etree
 from docx import Document
@@ -49,6 +49,7 @@ class DocumentSource:
     paragraphes: List[ParagrapheBrut] = field(default_factory=list)
     notes: Dict[str, NoteBasDePage] = field(default_factory=dict)
     nb_graphiques: int = 0
+    avertissements: List[str] = field(default_factory=list)
 
 
 # 1. EXTRACTION MULTI-FORMATS EN MÉMOIRE VIVE (.docx, .odt, .md, .txt) les autres formats ne sont pas traités
@@ -64,6 +65,52 @@ def extraire_document(flux_ou_chemin, extension: str) -> DocumentSource:
     raise ValueError(f"Format non supporté : {ext}. Formats acceptés : .docx, .odt, .md, .txt")
 
 
+def _w(nom: str) -> str:
+    """Nom qualifié WordprocessingML."""
+    return f"{{{W_NS}}}{nom}"
+
+
+def _propriete_active(rPr, nom: str) -> bool:
+    """Vrai si la propriété est présente et non désactivée (<w:i w:val="0"/>)."""
+    elem = rPr.find(_w(nom)) if rPr is not None else None
+    return elem is not None and elem.get(_w("val")) not in ("0", "false", "off")
+
+
+def _segments_paragraphe(p, notes: Dict[str, NoteBasDePage]) -> List[SegmentTexte]:
+    """Lit tous les runs d'un paragraphe, y compris liens hypertextes et insertions suivies."""
+    segs: List[SegmentTexte] = []
+    for r in p.iter(_w("r")):
+        # Ignore les runs d'un autre paragraphe (zones de texte)
+        if next(r.iterancestors(_w("p")), None) is not p:
+            continue
+        rPr = r.find(_w("rPr"))
+        ital, gras = _propriete_active(rPr, "i"), _propriete_active(rPr, "b")
+        for child in r:
+            if child.tag == _w("t") and child.text:
+                segs.append(SegmentTexte(child.text, italique=ital, gras=gras))
+            elif child.tag in (_w("tab"), _w("br")):
+                segs.append(SegmentTexte(" ", italique=ital, gras=gras))
+            elif child.tag == _w("noBreakHyphen"):
+                segs.append(SegmentTexte("\u2011", italique=ital, gras=gras))
+            elif child.tag == _w("footnoteReference"):
+                fn_id = child.get(_w("id"))
+                if fn_id in notes:
+                    segs.append(SegmentTexte("", note_id=fn_id))
+    return segs
+
+
+def _fusionner_segments(segments: List[SegmentTexte]) -> List[SegmentTexte]:
+    """Fusionne les segments voisins de même mise en forme (Word fragmente les runs)."""
+    resultat: List[SegmentTexte] = []
+    for seg in segments:
+        prec = resultat[-1] if resultat else None
+        if prec and not seg.note_id and not prec.note_id and replace(prec, texte="") == replace(seg, texte=""):
+            resultat[-1] = replace(prec, texte=prec.texte + seg.texte)
+        else:
+            resultat.append(replace(seg))
+    return resultat
+
+
 def _lire_docx_complet(flux_ou_chemin) -> DocumentSource:
     if isinstance(flux_ou_chemin, io.BytesIO):
         flux_ou_chemin.seek(0)
@@ -77,22 +124,23 @@ def _lire_docx_complet(flux_ou_chemin) -> DocumentSource:
     with zipfile.ZipFile(flux_ou_chemin, "r") as z:
         if "word/footnotes.xml" in z.namelist():
             xml_notes = etree.fromstring(z.read("word/footnotes.xml"))
-            for fn in xml_notes.findall(f"{{{W_NS}}}footnote"):
-                fn_id = fn.get(f"{{{W_NS}}}id")
-                fn_type = fn.get(f"{{{W_NS}}}type")
-                if fn_type in ("separator", "continuationSeparator") or fn_id in ("-1", "0"):
+            for fn in xml_notes.findall(_w("footnote")):
+                fn_id = fn.get(_w("id"))
+                if fn.get(_w("type")) in ("separator", "continuationSeparator") or fn_id in ("-1", "0"):
                     continue
-                segs_note = []
-                for p in fn.findall(f"{{{W_NS}}}p"):
-                    for r in p.findall(f"{{{W_NS}}}r"):
-                        rPr = r.find(f"{{{W_NS}}}rPr")
-                        is_italic = rPr is not None and rPr.find(f"{{{W_NS}}}i") is not None
-                        is_bold = rPr is not None and rPr.find(f"{{{W_NS}}}b") is not None
-                        for t in r.findall(f"{{{W_NS}}}t"):
-                            if t.text:
-                                segs_note.append(SegmentTexte(t.text, italique=is_italic, gras=is_bold))
+                segs_note: List[SegmentTexte] = []
+                for p in fn.findall(_w("p")):
+                    segs_p = _segments_paragraphe(p, {})
+                    if segs_note and segs_p:
+                        segs_note.append(SegmentTexte(" "))
+                    segs_note.extend(segs_p)
                 if segs_note:
-                    src.notes[fn_id] = NoteBasDePage(note_id=fn_id, segments=segs_note)
+                    # L'espace qui suit le numéro de note est retiré (il est recréé à l'écriture)
+                    segs_note[0].texte = segs_note[0].texte.lstrip()
+                    src.notes[fn_id] = NoteBasDePage(note_id=fn_id, segments=_fusionner_segments(segs_note))
+
+    if doc.tables:
+        src.avertissements.append(f"{len(doc.tables)} tableau(x) non repris : à réinsérer manuellement.")
 
     # Extraction des paragraphes, runs et appels de notes
     for p in doc.paragraphs:
@@ -109,18 +157,7 @@ def _lire_docx_complet(flux_ou_chemin) -> DocumentSource:
         est_liste = "List" in st_name or "Liste" in st_name or p._element.find(f".//{{{W_NS}}}numPr") is not None
         est_citation = "Quote" in st_name or "Citation" in st_name
 
-        segs = []
-        for r in p._element.findall(f"{{{W_NS}}}r"):
-            rPr = r.find(f"{{{W_NS}}}rPr")
-            is_italic = rPr is not None and rPr.find(f"{{{W_NS}}}i") is not None
-            is_bold = rPr is not None and rPr.find(f"{{{W_NS}}}b") is not None
-            for child in r:
-                if child.tag == f"{{{W_NS}}}t" and child.text:
-                    segs.append(SegmentTexte(child.text, italique=is_italic, gras=is_bold))
-                elif child.tag == f"{{{W_NS}}}footnoteReference":
-                    fn_id = child.get(f"{{{W_NS}}}id")
-                    if fn_id in src.notes:
-                        segs.append(SegmentTexte("", note_id=fn_id))
+        segs = _fusionner_segments(_segments_paragraphe(p._element, src.notes))
 
         p_brut = ParagrapheBrut(
             segments=segs, niveau_titre=niveau, est_liste=est_liste, est_citation=est_citation
@@ -215,7 +252,7 @@ def _lire_odt_xml(flux_ou_chemin) -> DocumentSource:
                     ital=(st_name in styles_italiques),
                     gras=(st_name in styles_gras),
                 )
-                p_brut = ParagrapheBrut(segments=segs, niveau_titre=niveau)
+                p_brut = ParagrapheBrut(segments=_fusionner_segments(segs), niveau_titre=niveau)
                 if p_brut.texte_complet or any(s.note_id for s in segs):
                     src.paragraphes.append(p_brut)
 
@@ -225,10 +262,16 @@ def _lire_odt_xml(flux_ou_chemin) -> DocumentSource:
 def _lire_texte_ou_md(flux_ou_chemin, is_md: bool) -> DocumentSource:
     src = DocumentSource()
     if isinstance(flux_ou_chemin, io.BytesIO):
-        lignes = flux_ou_chemin.getvalue().decode("utf-8").splitlines()
+        donnees = flux_ou_chemin.getvalue()
     else:
-        with open(flux_ou_chemin, "r", encoding="utf-8") as f:
-            lignes = f.readlines()
+        with open(flux_ou_chemin, "rb") as f:
+            donnees = f.read()
+    try:
+        texte = donnees.decode("utf-8-sig")  # gère aussi le BOM
+    except UnicodeDecodeError:
+        texte = donnees.decode("cp1252")
+        src.avertissements.append("Fichier non UTF-8 : lu en Windows-1252, vérifier les accents.")
+    lignes = texte.splitlines()
 
     lignes_corps = []
     for ligne in lignes:
@@ -312,7 +355,8 @@ def nettoyer_typographie_fr(texte: str) -> str:
     texte = re.sub(r"https?://[^\s,);]+", _masquer_url, texte)
 
     # Ponctuation double (; : ! ?) et symboles d'unité (% € £ $) -> espace insécable avant
-    texte = re.sub(r"\s*([;:!?%€£$])", rf"{NBSP}\1", texte)
+    texte = re.sub(r"(?<!\d)\s*([;:!?]+)|(?<=\d)\s*([;!?]+|:(?!\d))", lambda m: NBSP + (m.group(1) or m.group(2)), texte)
+    texte = re.sub(r"(?<=\d)\s*([%€£$])", rf"{NBSP}\1", texte)
 
     # Guillemets français (« et ») avec espaces insécables intérieures (y compris sur titres/citations EN)
     texte = re.sub(r'["“]([^"”]+)["”]', rf"«{NBSP}\1{NBSP}»", texte)
@@ -333,11 +377,11 @@ def nettoyer_typographie_fr(texte: str) -> str:
     # Nombres >= 1 000 (séparateur de milliers insécable, hors années 1500-2099)
     def _formater_nombre(m):
         num = m.group(0)
-        if len(num) == 4 and num[:2] in ("15", "16", "17", "18", "19", "20"):
+        if num.startswith("0") or len(num) == 4 and num[:2] in ("15", "16", "17", "18", "19", "20"):
             return num
         return f"{int(num):,}".replace(",", NBSP)
 
-    texte = re.sub(r"\b\d{4,}\b", _formater_nombre, texte)
+    texte = re.sub(r"(?<![\w./-])\d{4,}(?![\w/-]|\.\d)", _formater_nombre, texte)
 
     # Dates et heures
     texte = re.sub(
@@ -350,19 +394,19 @@ def nettoyer_typographie_fr(texte: str) -> str:
     texte = re.sub(rf"\b(années)\s+(\d{{4}})\b", rf"\1{NBSP}\2", texte, flags=re.IGNORECASE)
     texte = re.sub(r"\b(Mai)\s+(68)\b", rf"\1{NBSP}\2", texte)
     # Heures en chiffres sans espaces : 20h, 13h12
-    texte = re.sub(r"\b(\d{1,2})\s*h\s*(\d{2})?\b", r"\1h\2", texte)
+    texte = re.sub(r"\b(\d{1,2})\s*h(?:\s*(\d{2}))?\b", r"\1h\2", texte)
 
     # Références bibliographiques et abréviations (vol., n°, p., et al., et)
     texte = re.sub(r"\bVol\.\s*", f"vol.{NBSP}", texte)
     texte = re.sub(r"\bN°\s*", f"n°{NBSP}", texte)
-    texte = re.sub(r"\b(?:P\.|pp\.?)\s*", f"p.{NBSP}", texte)
-    texte = re.sub(r"\b(vol\.|n°|p\.)\s*(\d+|[ivxlcdm]+)", rf"\1{NBSP}\2", texte, flags=re.IGNORECASE)
+    texte = re.sub(r"\b(?:P\.|pp\.?)\s*(?=\d)", f"p.{NBSP}", texte)
+    texte = re.sub(r"\b(vol\.|n°|p\.)\s*(\d+|[ivxlcdm]+\b)", rf"\1{NBSP}\2", texte, flags=re.IGNORECASE)
     texte = re.sub(r"\bet\s+al\.", f"et{NBSP}al.", texte, flags=re.IGNORECASE)
     # Remplacer "&" par "et" dans les citations entre parenthèses
     texte = re.sub(r"\(([^)]+?)\s+&\s+([^)]+?)\)", r"(\1 et \2)", texte)
 
     # Majuscules accentuées et conventions lexicales RCE
-    texte = re.sub(r"(^|[.!?»]\s+)A\s+", r"\1À ", texte)
+    texte = re.sub(r"(^\s*|[.!?»]\s+)A\s+(?!priori\b|posteriori\b|contrario\b|fortiori\b|minima\b)(?=[a-zàâéèêîôûç])", r"\1À ", texte)
     texte = re.sub(r"\bEtat(-providence)?\b", r"État\1", texte)
     texte = re.sub(r"\bInternet\b", "internet", texte)
     texte = re.sub(r"\bministère de l['’]Education nationale\b", "ministère de l’Éducation nationale", texte)
@@ -376,19 +420,18 @@ def nettoyer_typographie_fr(texte: str) -> str:
         "Le", "La", "Les", "Un", "Une", "Des", "Du", "De", "En", "Dans", "Sur", "Sous",
         "Pour", "Par", "Avec", "Sans", "Mais", "Ou", "Et", "Donc", "Or", "Ni", "Car",
         "Ce", "Cette", "Ces", "Son", "Sa", "Ses", "Notre", "Votre", "Leur", "Au", "Aux",
-        "État", "France", "Paris", "Europe", "Union", "Cour", "Nations", "Mai",
+        "État", "France", "Paris", "Europe", "Union", "Cour", "Nations", "Mai", "Cependant", "Pourtant", "Ainsi", "Selon",
+        "Comme", "Depuis", "Après", "Avant", "Enfin", "Puis", "Chez", "Entre", "Si", "Quand",
     }
-    def _lier_prenom_nom(m):
-        p1, p2 = m.group(1), m.group(2)
-        if p1 in mots_outils or p2 in mots_outils:
-            return m.group(0)
-        return f"{p1}{NBSP}{p2}"
+    # Le second mot n'est pas consommé, pour traiter les noms en trois parties
+    mot = r"[A-ZÉÀÈÊÎÔÛÇ][a-zàâäéèêëïîôöùûüç-]+"
 
-    texte = re.sub(
-        r"\b([A-ZÉÀÈÊÎÔÛÇ][a-zàâäéèêëïîôöùûüç-]+)\s+([A-ZÉÀÈÊÎÔÛÇ][a-zàâäéèêëïîôöùûüç-]+)\b",
-        _lier_prenom_nom,
-        texte,
-    )
+    def _lier_prenom_nom(m):
+        if m.group(1) in mots_outils or m.group(3) in mots_outils:
+            return m.group(0)
+        return f"{m.group(1)}{NBSP}"
+
+    texte = re.sub(rf"\b({mot})(\s+)(?=({mot})\b)", _lier_prenom_nom, texte)
 
     for i, u in enumerate(urls):
         texte = texte.replace(f"__URL_{i}__", u)
@@ -418,18 +461,17 @@ def appliquer_enrichissements_segments(seg: SegmentTexte) -> List[SegmentTexte]:
         return [seg]
 
     motif_siecle = re.compile(
-        r"\b(xxi|xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|viii|vii|vi|v|iv|iii|ii|i|21|20|19|18|17)(?:ème|eme|e|er)?\s+(siècles?)\b",
+        r"\b(xxi|xx|xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|viii|vii|vi|v|iv|iii|ii|i|21|20|1[0-9]|[1-9])(?:ème|eme|er|e)?\s+(siècles?)\b",
         flags=re.IGNORECASE,
     )
-    conv_arabes = {"21": "xxi", "20": "xx", "19": "xix", "18": "xviii", "17": "xvii"}
+    romains = "i ii iii iv v vi vii viii ix x xi xii xiii xiv xv xvi xvii xviii xix xx xxi".split()
+    conv_arabes = {str(n): r for n, r in enumerate(romains, start=1)}
 
     intermediaire: List[SegmentTexte] = []
     pos = 0
     for m in motif_siecle.finditer(seg.texte):
         if m.start() > pos:
-            intermediaire.append(
-                SegmentTexte(seg.texte[pos : m.start()], seg.italique, seg.gras, seg.petites_majuscules)
-            )
+            intermediaire.append(replace(seg, texte=seg.texte[pos : m.start()]))
         num_brut = m.group(1).lower()
         romain = conv_arabes.get(num_brut, num_brut)
         suffixe = "er" if romain == "i" else "e"
@@ -441,7 +483,7 @@ def appliquer_enrichissements_segments(seg: SegmentTexte) -> List[SegmentTexte]:
         pos = m.end()
 
     if pos < len(seg.texte):
-        intermediaire.append(SegmentTexte(seg.texte[pos:], seg.italique, seg.gras, seg.petites_majuscules))
+        intermediaire.append(replace(seg, texte=seg.texte[pos:]))
 
     final: List[SegmentTexte] = []
     motif_italiques_auto = re.compile(
@@ -455,12 +497,12 @@ def appliquer_enrichissements_segments(seg: SegmentTexte) -> List[SegmentTexte]:
         p2 = 0
         for m in motif_italiques_auto.finditer(s.texte):
             if m.start() > p2:
-                final.append(SegmentTexte(s.texte[p2 : m.start()], s.italique, s.gras))
+                final.append(replace(s, texte=s.texte[p2 : m.start()]))
             expr = f"et{NBSP}al."
-            final.append(SegmentTexte(expr, italique=True, gras=s.gras))
+            final.append(replace(s, texte=expr, italique=True))
             p2 = m.end()
         if p2 < len(s.texte):
-            final.append(SegmentTexte(s.texte[p2:], s.italique, s.gras))
+            final.append(replace(s, texte=s.texte[p2:]))
 
     return final
 
@@ -530,13 +572,21 @@ def formater_reference_biblio(segments: List[SegmentTexte], alertes: List[str]) 
     pos_courante = 0
     for s in segments:
         fin_seg = pos_courante + len(s.texte)
+        if s.note_id:
+            resultats.append(s)
+            continue
         if fin_seg > idx_coupure:
             debut_local = max(0, idx_coupure - pos_courante)
             morceau = nettoyer_typographie_fr(s.texte[debut_local:])
             morceau = re.sub(rf"URL{NBSP}:\s*", f"URL{NBSP}:{NBSP}", morceau)
-            morceau = re.sub(r"(«[^»]+?)['’]([^»]+?)['’]([^»]+?»)", r"\1‘\2’\3", morceau)
+            # Guillemets simples dans un titre, sans toucher aux apostrophes (l’État)
+            morceau = re.sub(
+                r"«[^»]*»",
+                lambda m: re.sub(r"(?<!\w)['’](?=\w)(.+?)(?<=[\w.!?])['’](?!\w)", r"‘\1’", m.group(0)),
+                morceau,
+            )
 
-            parts_in = re.split(r"(\bin\s+)", morceau)
+            parts_in = re.split(r"((?<=,\s)in\s+)", morceau)
             for p_in in parts_in:
                 if not p_in:
                     continue
@@ -582,6 +632,7 @@ def _ajouter_note_bas_de_page(
     note: NoteBasDePage,
     nouvel_id: int,
     footnotes_part,
+    style_note: str = "Notesdebasdepage",
 ):
     """
     Insère l'appel de note en exposant dans le corps du texte, et écrit la note
@@ -593,19 +644,22 @@ def _ajouter_note_bas_de_page(
     vertAlign.set(qn("w:val"), "superscript")
     rPr.append(vertAlign)
     r_ref.append(rPr)
+    root = etree.fromstring(footnotes_part.blob)
+    # Identifiant unique, même si le modèle contient déjà des notes
+    id_xml = max([int(f.get(_w("id"))) for f in root.findall(_w("footnote"))] + [0]) + 1
+
     fn_ref = OxmlElement("w:footnoteReference")
-    fn_ref.set(qn("w:id"), str(nouvel_id))
+    fn_ref.set(qn("w:id"), str(id_xml))
     r_ref.append(fn_ref)
     paragraphe_word._p.append(r_ref)
 
-    root = etree.fromstring(footnotes_part.blob)
     fn_elem = etree.SubElement(root, f"{{{W_NS}}}footnote")
-    fn_elem.set(f"{{{W_NS}}}id", str(nouvel_id))
+    fn_elem.set(f"{{{W_NS}}}id", str(id_xml))
 
     p_fn = etree.SubElement(fn_elem, f"{{{W_NS}}}p")
     pPr = etree.SubElement(p_fn, f"{{{W_NS}}}pPr")
     pStyle = etree.SubElement(pPr, f"{{{W_NS}}}pStyle")
-    pStyle.set(f"{{{W_NS}}}val", "Notesdebasdepage")
+    pStyle.set(f"{{{W_NS}}}val", style_note)
 
     # Chiffre de note NON en exposant + simple espace
     r_num = etree.SubElement(p_fn, f"{{{W_NS}}}r")
@@ -615,7 +669,7 @@ def _ajouter_note_bas_de_page(
 
     segs_nettoyes: List[SegmentTexte] = []
     for s in note.segments:
-        s_clean = SegmentTexte(nettoyer_typographie_fr(s.texte), italique=s.italique, gras=s.gras)
+        s_clean = replace(s, texte=nettoyer_typographie_fr(s.texte))
         segs_nettoyes.extend(appliquer_enrichissements_segments(s_clean))
 
     if segs_nettoyes:
@@ -645,21 +699,34 @@ def _ajouter_note_bas_de_page(
 def _reordonner_appel_note_avant_ponctuation(segments: List[SegmentTexte]) -> List[SegmentTexte]:
     """Place l'appel de note avant l'éventuel signe de ponctuation ou guillemet fermant."""
     resultat = list(segments)
-    for i in range(1, len(resultat)):
+    i = 0
+    while i + 1 < len(resultat):
+        i += 1
         if resultat[i].note_id:
             prev_txt = resultat[i - 1].texte
             m = re.search(rf"({NBSP}?[».,;:!?]+)$", prev_txt)
             if m:
                 ponct = m.group(1)
-                resultat[i - 1].texte = prev_txt[: -len(ponct)]
-                if i + 1 < len(resultat) and not resultat[i + 1].note_id:
-                    resultat[i + 1].texte = ponct + resultat[i + 1].texte
-                else:
-                    resultat.insert(i + 1, SegmentTexte(ponct))
+                # La ponctuation déplacée conserve sa mise en forme d'origine
+                resultat.insert(i + 1, replace(resultat[i - 1], texte=ponct))
+                resultat[i - 1] = replace(resultat[i - 1], texte=prev_txt[: -len(ponct)])
     return resultat
 
 
 # 5. génération finale du document en style RCE et anonymisation du relecteur et contrôle de la correspondance en nombre de signes + contrôle des anomalies possibles
+
+def _extraire_citations(texte: str) -> Set[Tuple[str, str]]:
+    """Retourne les couples (premier auteur, année) cités dans un texte."""
+    nom = r"[A-ZÉÀÈÊÎÔÛÇ][a-zàâäéèêëïîôöùûüç-]+"
+    motif = rf"\b({nom})(?:\s+(?:et|&)\s+(?:al\.|{nom}))?[\s,(]+((?:19|20)\d{{2}})\b"
+    exclus = {"en", "depuis", "mai", "janvier", "février", "mars", "avril", "juin", "juillet",
+              "août", "septembre", "octobre", "novembre", "décembre"}
+    return {
+        (m.group(1).lower(), m.group(2))
+        for m in re.finditer(motif, texte)
+        if m.group(1).lower() not in exclus
+    }
+
 
 def generer_document_rce(
     flux_ou_chemin_entree,
@@ -679,11 +746,23 @@ def generer_document_rce(
         p._element.getparent().remove(p._element)
 
     footnotes_part = _initialiser_footnotes_part(doc_rce) if src.notes else None
+    styles_modele = {st.name.lower(): st for st in doc_rce.styles}
+    st_note = styles_modele.get("notes de bas de page") or styles_modele.get("footnote text")
+    id_style_note = st_note.style_id if st_note else "Notesdebasdepage"
+    styles_absents: Set[str] = set()
+
+    def _ajouter_paragraphe(texte: str = "", style: str = "Normal"):
+        """Ajoute un paragraphe ; signale un style absent du modèle au lieu de planter."""
+        # Test préalable : add_paragraph laisserait un doublon en échouant sur le style
+        if style.lower() not in styles_modele:
+            styles_absents.add(style)
+            return doc_rce.add_paragraph(texte)
+        return doc_rce.add_paragraph(texte, style=style)
     compteur_note_rce = 1
 
     zone = "ENTETE"
     total_signes = src.nb_graphiques * 1000
-    alertes = []
+    alertes = list(src.avertissements)
 
     a_titre_en = False
     a_resume_fr = False
@@ -714,17 +793,17 @@ def generer_document_rce(
         if txt_lower in ("résumé", "resume"):
             zone = "RESUME_FR"
             a_resume_fr = True
-            doc_rce.add_paragraph("Résumé", style="Bibliographie/Résumé/Abstract")
+            _ajouter_paragraphe("Résumé", style="Bibliographie/Résumé/Abstract")
             continue
         elif txt_lower == "abstract":
             zone = "ABSTRACT_EN"
             a_abstract_en = True
-            doc_rce.add_paragraph("Abstract", style="Bibliographie/Résumé/Abstract")
+            _ajouter_paragraphe("Abstract", style="Bibliographie/Résumé/Abstract")
             continue
         elif txt_lower in ("bibliographie", "références", "references", "sources"):
             zone = "BIBLIO"
             a_biblio = True
-            doc_rce.add_paragraph("Bibliographie", style="Bibliographie/Résumé/Abstract")
+            _ajouter_paragraphe("Bibliographie", style="Bibliographie/Résumé/Abstract")
             continue
 
         style_cible = "Normal"
@@ -763,12 +842,16 @@ def generer_document_rce(
                 style_cible = "Corps du texte"
 
         elif zone == "CORPS":
-            # Collecter les citations (Auteur, année) pour contrôle croisé avec la bibliographie
-            for m_cit in re.finditer(r"([A-ZÉÀÈÊÎÔÛÇ][a-zàâäéèêëïîôöùûüç-]+)(?:\s+et\s+al\.)?[\s,(]+(\d{4})\b", txt):
-                citations_texte.add((m_cit.group(1).lower(), m_cit.group(2)))
+            # Collecter les citations (Auteur, année), y compris dans les notes
+            textes = [txt] + [
+                "".join(x.texte for x in src.notes[n.note_id].segments)
+                for n in p_brut.segments if n.note_id in src.notes
+            ]
+            for t in textes:
+                citations_texte |= _extraire_citations(t)
 
             if not saut_intro_ajoute:
-                doc_rce.add_paragraph("", style="Normal")
+                _ajouter_paragraphe("", style="Normal")
                 saut_intro_ajoute = True
                 if p_brut.est_citation or (txt.startswith("«") and txt.endswith("»")):
                     style_cible = "Exergue"
@@ -831,14 +914,14 @@ def generer_document_rce(
 
         segments_finaux = _reordonner_appel_note_avant_ponctuation(segments_finaux)
 
-        p_out = doc_rce.add_paragraph(style=style_cible)
+        p_out = _ajouter_paragraphe(style=style_cible)
         if alignement_droite:
             p_out.alignment = WD_ALIGN_PARAGRAPH.RIGHT
 
         for seg in segments_finaux:
             if seg.note_id and seg.note_id in src.notes and footnotes_part is not None:
                 _ajouter_note_bas_de_page(
-                    p_out, src.notes[seg.note_id], compteur_note_rce, footnotes_part
+                    p_out, src.notes[seg.note_id], compteur_note_rce, footnotes_part, id_style_note
                 )
                 compteur_note_rce += 1
             else:
@@ -847,6 +930,9 @@ def generer_document_rce(
                 run.bold = seg.gras
                 run.font.small_caps = seg.petites_majuscules
                 run.font.superscript = seg.exposant
+
+    if zone in ("RESUME_FR", "ABSTRACT_EN"):
+        alertes.append("Fin du résumé/abstract non détectée (ligne « Keywords » absente ?) : le corps du texte n'a pas été formaté.")
 
     # Contrôles structurels et correspondance citations <-> bibliographie
     if not a_titre_en and type_papier != "Encadré":
@@ -864,10 +950,15 @@ def generer_document_rce(
         for auteur, annee in sorted(absents_biblio):
             alertes.append(f"Citation dans le texte absente de la bibliographie : {auteur.capitalize()} ({annee}).")
 
+    for nom_style in sorted(styles_absents):
+        alertes.append(f"Style « {nom_style} » absent du modèle : style par défaut utilisé.")
+    alertes = list(dict.fromkeys(alertes))  # supprime les doublons
+
     # Anonymisation des métadonnées du fichier Word
     doc_rce.core_properties.author = "Relecture RCE"
     doc_rce.core_properties.last_modified_by = "Relecture RCE"
     doc_rce.core_properties.comments = ""
+    doc_rce.core_properties.title = ""
 
     doc_rce.save(flux_ou_chemin_sortie)
     return total_signes, alertes

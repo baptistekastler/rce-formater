@@ -16,7 +16,7 @@ with col1:
     )
 with col2:
     type_papier = st.selectbox(
-        "2. Quel type de manuscrit",
+        "2. Quel type de manuscrit ?",
         ["Article", "Encadré", "Entretien"],
     )
 

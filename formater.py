@@ -85,9 +85,12 @@ def _segments_paragraphe(p, notes: Dict[str, NoteBasDePage]) -> List[SegmentText
             continue
         rPr = r.find(_w("rPr"))
         ital, gras = _propriete_active(rPr, "i"), _propriete_active(rPr, "b")
+        caps = _propriete_active(rPr, "smallCaps")
+        va = rPr.find(_w("vertAlign")) if rPr is not None else None
+        expo = va is not None and va.get(_w("val")) == "superscript"
         for child in r:
             if child.tag == _w("t") and child.text:
-                segs.append(SegmentTexte(child.text, italique=ital, gras=gras))
+                segs.append(SegmentTexte(child.text, ital, gras, petites_majuscules=caps, exposant=expo))
             elif child.tag in (_w("tab"), _w("br")):
                 segs.append(SegmentTexte(" ", italique=ital, gras=gras))
             elif child.tag == _w("noBreakHyphen"):
@@ -149,10 +152,11 @@ def _lire_docx_complet(flux_ou_chemin) -> DocumentSource:
 
         niveau = 0
         st_name = p.style.name if p.style else ""
-        if st_name.startswith("Heading 1") or "Titre 1" in st_name or "Titre 2" in st_name:
-            niveau = 1
-        elif st_name.startswith("Heading 2") or "Titre 3" in st_name:
+        # Niveau 1 de Word = titre de l'article ; 2 = partie ; 3 = sous-partie
+        if st_name.startswith(("Heading 3", "Titre 3")):
             niveau = 2
+        elif st_name.startswith(("Heading 1", "Titre 1", "Heading 2", "Titre 2")):
+            niveau = 1
 
         est_liste = "List" in st_name or "Liste" in st_name or p._element.find(f".//{{{W_NS}}}numPr") is not None
         est_citation = "Quote" in st_name or "Citation" in st_name
@@ -338,7 +342,15 @@ def _lire_texte_ou_md(flux_ou_chemin, is_md: bool) -> DocumentSource:
 MOIS_FR = r"(?:janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre)"
 
 
-def nettoyer_typographie_fr(texte: str) -> str:
+def _est_anglais(texte: str) -> bool:
+    """Heuristique : mots-outils anglais présents et aucun mot-outil français."""
+    mots = set(re.findall(r"[a-zàâéèêîôûç]+", texte.lower()))
+    return bool(mots & {"the", "of", "and", "is", "on", "for", "to", "an", "with", "how", "what"}) and not (
+        mots & {"le", "la", "les", "de", "des", "du", "et", "une", "est", "pour", "dans"}
+    )
+
+
+def nettoyer_typographie_fr(texte: str, lier_noms: bool = True) -> str:
     """Applique l'intégralité des règles typographiques françaises de la charte RCE."""
     if not texte:
         return texte
@@ -352,7 +364,12 @@ def nettoyer_typographie_fr(texte: str) -> str:
     def _masquer_url(m):
         urls.append(m.group(0))
         return f"__URL_{len(urls)-1}__"
-    texte = re.sub(r"https?://[^\s,);]+", _masquer_url, texte)
+    # Les numéros de page sont protégés comme les URL (p. 1031 sans séparateur)
+    texte = re.sub(r"https?://[^\s,);]+|(?<=\bp\.)\s*\d+(?:[-–]\d+)?", _masquer_url, texte)
+
+    # Apostrophes typographiques et tiret d'incise saisi avec un trait d'union
+    texte = re.sub(r"(?<=\w)'", "’", texte)
+    texte = re.sub(r"(?<=[^\d\s]) - (?=[^\d\s])", " – ", texte)
 
     # Ponctuation double (; : ! ?) et symboles d'unité (% € £ $) -> espace insécable avant
     texte = re.sub(r"(?<!\d)\s*([;:!?]+)|(?<=\d)\s*([;!?]+|:(?!\d))", lambda m: NBSP + (m.group(1) or m.group(2)), texte)
@@ -431,9 +448,38 @@ def nettoyer_typographie_fr(texte: str) -> str:
             return m.group(0)
         return f"{m.group(1)}{NBSP}"
 
-    texte = re.sub(rf"\b({mot})(\s+)(?=({mot})\b)", _lier_prenom_nom, texte)
+    if lier_noms and not _est_anglais(texte):
+        texte = re.sub(rf"\b({mot})(\s+)(?=({mot})\b)", _lier_prenom_nom, texte)
+
+    # Citations « Nom, Nom et Nom, année » : le groupe reste solidaire
+    if lier_noms:
+        nom = r"(?:La[\s\u00A0])?[A-ZÉ][a-zàâäéèêëïîôöùûüç-]+"
+        texte = re.sub(
+            rf"\b{nom}(?:(?:,\s+|\s+et\s+){nom})*(?:\s+et\s+al\.)?,\s+(?=(?:19|20)\d\d\b)",
+            lambda m: re.sub(r"\s+", NBSP, m.group(0)),
+            texte,
+        )
+
+    # Initiale + nom (R. Coase, D. L. Chen), sans lier une fin de phrase (« option A. Le »)
+    texte = re.sub(
+        r"(?<!\w)([A-ZÉ]\.)\s+(?!(?:Le|La|Les|Il|Elle|Ce|Cette|Ces|En|Dans|The|In|This)\b)(?=[A-ZÉ])",
+        rf"\1{NBSP}",
+        texte,
+    )
+    # Particules de noms en milieu de phrase (La Porta, Van Parijs) et villes en « New »
+    if lier_noms:
+        texte = re.sub(r"(?<=[\w,;(] )(La|Le|Van|Von)\s+(?=[A-ZÉ][a-zé])", rf"\1{NBSP}", texte)
+    texte = re.sub(r"\bNew\s+(?=York|Haven|Delhi|Jersey)", f"New{NBSP}", texte)
+
+    # Les titres anglais gardent leur ponctuation sans espace
+    def _ponctuation_en(t: str) -> str:
+        return re.sub(rf"{NBSP}([;:!?])", r"\1", t) if _est_anglais(t) else t
+
+    texte = re.sub(r"«[^»]*»", lambda m: _ponctuation_en(m.group(0)), texte)
+    texte = _ponctuation_en(texte)
 
     for i, u in enumerate(urls):
+        u = re.sub(r"^\s+", NBSP, u)  # p.<espace insécable>1031
         texte = texte.replace(f"__URL_{i}__", u)
 
     return texte
@@ -445,10 +491,38 @@ def nettoyer_typographie_en(texte: str) -> str:
         return texte
     texte = texte.replace("\u00AD", "")
     texte = re.sub(r"[ \t]{2,}", " ", texte)
+    texte = re.sub(r"(?<=\w)'", "’", texte)
     texte = re.sub(r"\s+([;:!?])", r"\1", texte)
     texte = re.sub(r'«\s*([^»]+?)\s*»', r"“\1”", texte)
     texte = re.sub(r'"([^"]+)"', r"“\1”", texte)
     return texte
+
+
+def _apparier_guillemets(segments: List[SegmentTexte], ouvrant: str, fermant: str) -> None:
+    """Convertit les guillemets droits même si la paire est répartie sur plusieurs segments."""
+    total = sum(x.texte.count('"') for x in segments)
+    if not total or total % 2:
+        return  # paire incomplète : on ne devine pas
+    rang = 0
+    for seg in segments:
+        morceaux = seg.texte.split('"')
+        texte = morceaux[0]
+        for morceau in morceaux[1:]:
+            texte += (ouvrant if rang % 2 == 0 else fermant) + morceau
+            rang += 1
+        seg.texte = texte
+
+
+def _lier_noms_entre_segments(segments: List[SegmentTexte]) -> None:
+    """Espace insécable quand un nom est coupé par un changement de mise en forme."""
+    for prec, suiv in zip(segments, segments[1:]):
+        if prec.note_id or suiv.note_id or not prec.texte.endswith(" "):
+            continue
+        initiale = re.search(r"(?<![\w-])[A-ZÉ]\. $", prec.texte) and re.match(r"[A-ZÉ]", suiv.texte)
+        # Prénom suivi d'un patronyme en petites majuscules
+        prenom = suiv.petites_majuscules and re.search(r"\b[A-ZÉ][a-zàâéèêëîïôûç-]+ $", prec.texte)
+        if initiale or prenom:
+            prec.texte = prec.texte[:-1] + NBSP
 
 
 def appliquer_enrichissements_segments(seg: SegmentTexte) -> List[SegmentTexte]:
@@ -509,6 +583,19 @@ def appliquer_enrichissements_segments(seg: SegmentTexte) -> List[SegmentTexte]:
 
 # 3. On essaye ici d'appliquer les règles pour la bibliographie même s'il y a peut d'espoir que l'automatisation fonctionne bien
 
+def _formater_auteurs(partie: str) -> List[SegmentTexte]:
+    """Met en petites majuscules les noms, pas les initiales, liaisons ni mentions (dir.)."""
+    neutre = r"(\s*,\s*|\s*\bet\b\s*(?:al\.)?|\s*\((?:éds?|dirs?|réals?)\.\)|(?<![\w-])(?:[A-ZÉ]\.[\s-]*)+|\s+(?=[A-ZÉ]\.))"
+    partie = re.sub(r"(?<=\.)[ \t]+(?=[A-ZÉ])", NBSP, partie)
+    partie = re.sub(r"(?<=\w)(?<!\bet)[ \t]+(?=[A-ZÉ]\.)", NBSP, partie)
+    partie = re.sub(r"\bLa Porta\b", f"La{NBSP}Porta", partie)
+    return [
+        SegmentTexte(m, petites_majuscules=not (re.fullmatch(neutre, m) or not m.strip()))
+        for m in re.split(neutre, partie)
+        if m
+    ]
+
+
 def formater_reference_biblio(segments: List[SegmentTexte], alertes: List[str]) -> List[SegmentTexte]:
     """
     Formate chaque entrée bibliographique selon les conventions RCE :
@@ -533,7 +620,7 @@ def formater_reference_biblio(segments: List[SegmentTexte], alertes: List[str]) 
     match_split = re.search(r"(\s*\(\d{4}(?:,\s*\d{4})?\)\s*,|\s*,\s*«)", texte_total)
     if not match_split:
         return [
-            SegmentTexte(nettoyer_typographie_fr(s.texte), italique=s.italique, gras=s.gras)
+            replace(s, texte=nettoyer_typographie_fr(s.texte, lier_noms=False))
             for s in segments
         ]
 
@@ -544,30 +631,7 @@ def formater_reference_biblio(segments: List[SegmentTexte], alertes: List[str]) 
     partie_auteurs = re.sub(r"\s*&\s*", " et ", partie_auteurs)
     partie_auteurs = re.sub(r",\s+et\s+", " et ", partie_auteurs)
 
-    # Espaces insécables dans les noms d'auteurs ou d'organismes
-    partie_auteurs = re.sub(
-        r"\b([A-ZÉÀÈÊÎÔÛÇ][a-zàâäéèêëïîôöùûüç-]+)\s+([A-Z]\.)",
-        rf"\1{NBSP}\2",
-        partie_auteurs,
-    )
-    partie_auteurs = re.sub(
-        r"\b([A-Z]\.)\s+([A-ZÉÀÈÊÎÔÛÇ][a-zàâäéèêëïîôöùûüç-]+)",
-        rf"\1{NBSP}\2",
-        partie_auteurs,
-    )
-    partie_auteurs = re.sub(r"\b([A-Z]\.)\s+([A-Z]\.)", rf"\1{NBSP}\2", partie_auteurs)
-    if not re.search(r"\b[A-Z]\.", partie_auteurs):
-        partie_auteurs = re.sub(r"\s+", NBSP, partie_auteurs.strip())
-
-    resultats: List[SegmentTexte] = []
-    morceaux = re.split(r"(\s+et\s+|\s*\((?:éds?|dirs?|réals?)\.\))", partie_auteurs)
-    for m in morceaux:
-        if not m:
-            continue
-        if re.fullmatch(r"\s+et\s+|\s*\((?:éds?|dirs?|réals?)\.\)", m):
-            resultats.append(SegmentTexte(m, petites_majuscules=False))
-        else:
-            resultats.append(SegmentTexte(m, petites_majuscules=True))
+    resultats: List[SegmentTexte] = _formater_auteurs(partie_auteurs)
 
     pos_courante = 0
     for s in segments:
@@ -577,7 +641,7 @@ def formater_reference_biblio(segments: List[SegmentTexte], alertes: List[str]) 
             continue
         if fin_seg > idx_coupure:
             debut_local = max(0, idx_coupure - pos_courante)
-            morceau = nettoyer_typographie_fr(s.texte[debut_local:])
+            morceau = nettoyer_typographie_fr(s.texte[debut_local:], lier_noms=False)
             morceau = re.sub(rf"URL{NBSP}:\s*", f"URL{NBSP}:{NBSP}", morceau)
             # Guillemets simples dans un titre, sans toucher aux apostrophes (l’État)
             morceau = re.sub(
@@ -592,8 +656,13 @@ def formater_reference_biblio(segments: List[SegmentTexte], alertes: List[str]) 
                     continue
                 if re.fullmatch(r"in\s+", p_in):
                     resultats.append(SegmentTexte("in ", italique=True, gras=s.gras))
-                else:
-                    resultats.append(SegmentTexte(p_in, italique=s.italique, gras=s.gras))
+                    continue
+                # Directeurs d'ouvrage cités après « in »
+                m_dir = re.match(r"(.+?)(\s*\((?:éds?|dirs?)\.\).*)", p_in, flags=re.DOTALL)
+                if m_dir and resultats and resultats[-1].texte == "in ":
+                    resultats.extend(_formater_auteurs(m_dir.group(1)))
+                    p_in = m_dir.group(2)
+                resultats.append(replace(s, texte=p_in))
         pos_courante = fin_seg
 
     return resultats
@@ -715,17 +784,25 @@ def _reordonner_appel_note_avant_ponctuation(segments: List[SegmentTexte]) -> Li
 
 # 5. génération finale du document en style RCE et anonymisation du relecteur et contrôle de la correspondance en nombre de signes + contrôle des anomalies possibles
 
-def _extraire_citations(texte: str) -> Set[Tuple[str, str]]:
-    """Retourne les couples (premier auteur, année) cités dans un texte."""
-    nom = r"[A-ZÉÀÈÊÎÔÛÇ][a-zàâäéèêëïîôöùûüç-]+"
-    motif = rf"\b({nom})(?:\s+(?:et|&)\s+(?:al\.|{nom}))?[\s,(]+((?:19|20)\d{{2}})\b"
+NOM_AUTEUR = r"(?:La[\s\u00A0])?[A-ZÉÀÈÊÎÔÛÇ][a-zàâäéèêëïîôöùûüç]+(?:-(?:de-)?[A-ZÉ][a-zàâäéèêëïîôöùûüç]+)*"
+
+
+def _extraire_citations(texte: str) -> Set[Tuple[Tuple[str, ...], str]]:
+    """Retourne les couples (noms cités, année)."""
+    liaison = r"(?:\s*,\s*|\s+et\s+|\s*&\s*)"
+    motif = rf"\b({NOM_AUTEUR}(?:{liaison}{NOM_AUTEUR})*)(?:\s+et\s+al\.)?[\s,(]+((?:19|20)\d{{2}})\b"
     exclus = {"en", "depuis", "mai", "janvier", "février", "mars", "avril", "juin", "juillet",
               "août", "septembre", "octobre", "novembre", "décembre"}
-    return {
-        (m.group(1).lower(), m.group(2))
-        for m in re.finditer(motif, texte)
-        if m.group(1).lower() not in exclus
-    }
+    citations = set()
+    for m in re.finditer(motif, texte):
+        noms = tuple(
+            n.replace(NBSP, " ").lower()
+            for n in re.findall(NOM_AUTEUR, m.group(1))
+            if n.lower() not in exclus
+        )
+        if noms:
+            citations.add((noms, m.group(2)))
+    return citations
 
 
 def generer_document_rce(
@@ -754,6 +831,16 @@ def generer_document_rce(
     def _ajouter_paragraphe(texte: str = "", style: str = "Normal"):
         """Ajoute un paragraphe ; signale un style absent du modèle au lieu de planter."""
         # Test préalable : add_paragraph laisserait un doublon en échouant sur le style
+        equivalents = {
+            "Titre 1, Titre Article": "Heading 1",
+            "Titre 2, Titre de partie": "Heading 2",
+            "Titre 3, Titre de sous-partie": "Heading 3",
+            "Paragraphe de liste": "List Paragraph",
+            "Citation/extrait": "Quote",
+            "Légendes": "Caption",
+        }
+        if style.lower() not in styles_modele:
+            style = equivalents.get(style, style)
         if style.lower() not in styles_modele:
             styles_absents.add(style)
             return doc_rce.add_paragraph(texte)
@@ -770,7 +857,7 @@ def generer_document_rce(
     a_biblio = False
     saut_intro_ajoute = False
 
-    citations_texte: Set[Tuple[str, str]] = set()
+    citations_texte: Set[Tuple[Tuple[str, ...], str]] = set()
     refs_biblio: Set[Tuple[str, str]] = set()
 
     if type_papier == "Encadré":
@@ -809,6 +896,10 @@ def generer_document_rce(
         style_cible = "Normal"
         alignement_droite = False
 
+        # Sans ligne « Résumé », un long paragraphe marque la fin de l'en-tête
+        if zone == "ENTETE" and len(doc_rce.paragraphs) >= 3 and len(txt) > 250:
+            zone = "CORPS"
+
         if zone == "ENTETE":
             nb_existants = len(doc_rce.paragraphs)
             if nb_existants == 0:
@@ -839,7 +930,7 @@ def generer_document_rce(
                 if txt_lower.startswith("keywords"):
                     zone = "CORPS"
             else:
-                style_cible = "Corps du texte"
+                style_cible = "Normal"
 
         elif zone == "CORPS":
             # Collecter les citations (Auteur, année), y compris dans les notes
@@ -881,14 +972,34 @@ def generer_document_rce(
                     style_cible = "Titre 2, Titre de partie"
                 elif p_brut.niveau_titre == 2 or re.match(r"^[1-9]\.[1-9]\s+", txt):
                     style_cible = "Titre 3, Titre de sous-partie"
+                elif (
+                    len(txt) <= 150
+                    and not txt.endswith((".", ":", ";", ",", "»"))
+                    and all(x.gras for x in p_brut.segments if x.texte.strip() and not x.note_id)
+                ):
+                    style_cible = "Titre 2, Titre de partie"
                 else:
                     style_cible = "Normal"
+                if style_cible.startswith("Titre"):
+                    # Le style du titre suffit : le gras manuel est retiré
+                    for x in p_brut.segments:
+                        x.gras = False
 
         elif zone == "BIBLIO":
             style_cible = "Normal"
-            m_bib = re.match(r"^([A-ZÉÀÈÊÎÔÛÇ][a-zàâäéèêëïîôöùûüç-]+).*?\((\d{4})", txt)
+            m_bib = re.match(rf"^({NOM_AUTEUR}).*?\((\d{{4}})", txt)
             if m_bib:
-                refs_biblio.add((m_bib.group(1).lower(), m_bib.group(2)))
+                refs_biblio.add((m_bib.group(1).replace(NBSP, " ").lower(), m_bib.group(2)))
+
+        # Langue : titre anglais (2e ligne), abstract et keywords ; les mots-clés restent français
+        en_tete = zone == "ENTETE" or style_cible == "Nom auteur"
+        est_en = (
+            txt_lower.startswith("keywords")
+            or (zone == "ABSTRACT_EN" and not txt_lower.startswith(("mots-clés", "mots clés")))
+            or (style_cible == "Titre 1, Titre Article" and len(doc_rce.paragraphs) == 1)
+        )
+
+        _apparier_guillemets(p_brut.segments, *(("“", "”") if est_en else ("«", "»")))
 
         segments_finaux: List[SegmentTexte] = []
         if zone == "BIBLIO":
@@ -898,20 +1009,17 @@ def generer_document_rce(
                 if seg.note_id:
                     segments_finaux.append(seg)
                     continue
-                if zone == "ABSTRACT_EN" or txt_lower.startswith("keywords"):
-                    t_clean = nettoyer_typographie_en(seg.texte)
-                    segments_finaux.append(SegmentTexte(t_clean, seg.italique, seg.gras))
+                if est_en:
+                    segments_finaux.append(replace(seg, texte=nettoyer_typographie_en(seg.texte)))
                 else:
-                    t_clean = nettoyer_typographie_fr(seg.texte)
-                    if style_cible == "Nom auteur":
-                        t_clean = re.sub(
-                            r"\b([A-ZÉÀÈÊÎÔÛÇ][a-zàâäéèêëïîôöùûüç-]+)\s+([A-ZÉÀÈÊÎÔÛÇ][a-zàâäéèêëïîôöùûüç-]+)\b",
-                            rf"\1{NBSP}\2",
-                            t_clean,
-                        )
-                    seg_temp = SegmentTexte(t_clean, seg.italique, seg.gras)
-                    segments_finaux.extend(appliquer_enrichissements_segments(seg_temp))
+                    t_clean = nettoyer_typographie_fr(seg.texte, lier_noms=not (en_tete or seg.italique))
+                    segments_finaux.extend(appliquer_enrichissements_segments(replace(seg, texte=t_clean)))
 
+        # Signature de l'auteur : prénom et nom solidaires
+        if style_cible == "Nom auteur":
+            for x in segments_finaux:
+                x.texte = re.sub(r"(?<=[\w.]) (?=[A-ZÉ])", NBSP, x.texte)
+        _lier_noms_entre_segments(segments_finaux)
         segments_finaux = _reordonner_appel_note_avant_ponctuation(segments_finaux)
 
         p_out = _ajouter_paragraphe(style=style_cible)
@@ -943,12 +1051,18 @@ def generer_document_rce(
         alertes.append("Section « Bibliographie » non détectée.")
 
     if a_biblio and refs_biblio:
-        non_cites = refs_biblio - citations_texte
-        absents_biblio = citations_texte - refs_biblio
+        non_cites = {
+            (auteur, annee) for auteur, annee in refs_biblio
+            if not any(annee == a and auteur in noms for noms, a in citations_texte)
+        }
+        absents_biblio = {
+            (noms[-1], annee) for noms, annee in citations_texte
+            if not any((n, annee) in refs_biblio for n in noms)
+        }
         for auteur, annee in sorted(non_cites):
-            alertes.append(f"Référence en bibliographie non repérée dans le texte : {auteur.capitalize()} ({annee}).")
+            alertes.append(f"Référence en bibliographie non repérée dans le texte : {auteur.title()} ({annee}).")
         for auteur, annee in sorted(absents_biblio):
-            alertes.append(f"Citation dans le texte absente de la bibliographie : {auteur.capitalize()} ({annee}).")
+            alertes.append(f"Citation dans le texte absente de la bibliographie : {auteur.title()} ({annee}).")
 
     for nom_style in sorted(styles_absents):
         alertes.append(f"Style « {nom_style} » absent du modèle : style par défaut utilisé.")
